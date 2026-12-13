@@ -3,11 +3,11 @@
 The window runs these phases, one step at a time, and records every step in the state file:
   1. every guest: pre-patch snapshot, apt full-upgrade, restart if it needs one, drop the snapshot
   2. every SSH host (the Pi): apt full-upgrade, reboot if /run/reboot-required, wait for it to answer
-  3. every Docker host: rebuild every agent container (fresh base image + apt full-upgrade)
+  3. every Docker host (optional, when DOCKER_HOSTS is set): rebuild every agent container
   4. every node: apt full-upgrade only
   5. node reboots, not before NODE_REBOOT_DELAY_MINUTES after the window started (quorate, all nodes
      online, one at a time); guests that were running are started again if they didn't come back
-This agent runs inside one of the guests, on one of the nodes and as one of the containers, so
+This agent runs inside one of the guests (typically an LXC) on one of the nodes, so
 everything that would restart it comes last in its phase, and the step is marked before it
 happens: after the restart it finds the unfinished window and carries on.
 """
@@ -85,6 +85,11 @@ def plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
+def is_failover(tags: list[str]) -> bool:
+    """True for ephemeral failover LXCs created by lxcmover-agent during a host outage."""
+    return any(tag.strip().lower() == "failover" for tag in tags)
+
+
 def schedule_due(cfg: Config, last: dict, now: datetime) -> list[str]:
     """Which scheduled runs are due at local time `now`: "check" daily, "window" weekly."""
     due, today, hhmm = [], now.date().isoformat(), now.strftime("%H:%M")
@@ -125,10 +130,10 @@ class Patcher:
 
     def guest_target(self, g: dict) -> Target:
         vmid, name = str(g["vmid"]), g.get("name") or str(g["vmid"])
-        tags = [x for x in str(g.get("tags") or "").replace(",", ";").split(";") if x]
+        tags = [x.strip() for x in str(g.get("tags") or "").replace(",", ";").split(";") if x.strip()]
         t = Target(f"guest:{vmid}", g.get("type", "lxc"), vmid, name, g.get("node", "?"), tags,
                    status=g.get("status") or "unknown")
-        if self.cfg.excluded(vmid, name):
+        if self.cfg.excluded(vmid, name) or is_failover(tags):
             t.status = "excluded"
         elif t.node not in self.cfg.nodes:
             t.error = f"its node {t.node} isn't in PVE_NODES"
@@ -236,7 +241,7 @@ class Patcher:
     # --- guests ---
 
     def is_self(self, t: Target) -> bool:
-        return t.kind != "node" and t.ident == self.cfg.self_guest
+        return t.kind in ("lxc", "qemu") and bool(self.cfg.self_guest) and t.ident == self.cfg.self_guest
 
     def self_node(self) -> str | None:
         for g in self.inventory.get("guests") or []:
@@ -276,8 +281,8 @@ class Patcher:
         everything succeeded, kept whenever something didn't. For this agent's own guest the step is
         marked "rebooting" before the restart, which takes this agent down with it."""
         done, snap = "no updates", None
-        # A snapshot from an attempt that was cut off: upgrading Docker in this agent's own guest
-        # restarts this agent mid-step, and the resumed step finds no updates left.
+        # A snapshot from an attempt that was cut off: upgrading a package in this agent's own guest
+        # can restart this agent mid-step, and the resumed step finds no updates left.
         earlier = (step or {}).get("snapshot")
         if t.updates:
             try:
@@ -425,7 +430,7 @@ class Patcher:
             if t.node == self.self_node():
                 self.notifier.report("Maintenance window: rebooting " + t.name,
                                      [f"🔁 {t.md}: rebooting now. Patchers Anonymous runs on it: it carries on if HA "
-                                      "migrates its VM away, or finishes the window when the node is back."])
+                                      "migrates its guest away, or finishes the window when the node is back."])
             self.cluster.call(t.node, "node-reboot", timeout=120)
             self.sleep(60)  # if this agent's VM restarts with the node, the resumed step waits below
         deadline = self.clock() + WAIT_NODE
@@ -457,12 +462,12 @@ class Patcher:
         """Every step of a window from the last check, this agent's own guest/host/node last in each phase."""
         guests = [t for t in self.targets.values()
                   if t.kind in ("lxc", "qemu") and t.status == "running" and t.supported and not t.error
-                  and (t.updates or t.restart_needed)]
+                  and not is_failover(t.tags) and (t.updates or t.restart_needed)]
         guests.sort(key=lambda t: (self.is_self(t), t.node, int(t.ident)))
         steps = [{"kind": "guest", "id": t.ident, "status": "pending"} for t in guests]
         steps += [{"kind": "host", "id": t.ident, "status": "pending"} for t in self.targets.values()
                   if t.kind == "host" and (t.error or t.updates or t.restart_needed)]
-        if self.cfg.redeploy:
+        if self.cfg.redeploy and self.cfg.docker_hosts:
             me = next((g.get("name") for g in self.inventory.get("guests") or []
                        if str(g.get("vmid")) == self.cfg.self_guest), None)
             steps += [{"kind": "redeploy", "id": h, "status": "pending"}
@@ -647,11 +652,16 @@ class Patcher:
             targets = [t.summary() for t in self.targets.values()]
             jobs = [{k: j.get(k) for k in ("id", "kind", "targets", "state")} for j in self.jobs[-5:]]
         win = self.state["window"]
+        phases = ["every guest"]
+        if self.cfg.hosts:
+            phases.append("the SSH hosts")
+        if self.cfg.redeploy and self.cfg.docker_hosts:
+            phases.append("every agent container")
+        phases.append("every node's patches")
         return {"last_check_seconds_ago": None if self.last_check_at is None else int(self.clock() - self.last_check_at),
                 "schedule": f"check daily at {self.cfg.check_time}; maintenance window {self.window_text()} "
-                            f"({self.cfg.timezone}): every guest, the SSH hosts, every agent container, every "
-                            f"node's patches, then node reboots from {self.cfg.node_reboot_delay_minutes} min after "
-                            "the window starts",
+                            f"({self.cfg.timezone}): {', '.join(phases)}, then node reboots from "
+                            f"{self.cfg.node_reboot_delay_minutes} min after the window starts",
                 "window": {"in_progress": bool(win.get("steps") and not win.get("finished")),
                            "steps": [{k: s.get(k) for k in ("kind", "id", "status", "result")} for s in win.get("steps") or []]},
                 "targets": targets, "recent_jobs": jobs}
@@ -692,6 +702,8 @@ class Patcher:
                 "message": "Queued. Patches only; a needed reboot happens in the maintenance window."}
 
     def request_redeploy(self, host: str = "all") -> dict:
+        if not self.cfg.docker_hosts:
+            raise ValueError("no Docker hosts are configured (DOCKER_HOSTS is empty)")
         hosts = list(self.cfg.docker_hosts) if host in ("", "all") else [host]
         unknown = [h for h in hosts if h not in self.cfg.docker_hosts]
         if unknown or not hosts:

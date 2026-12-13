@@ -1,13 +1,14 @@
 # Patchers Anonymous
 
-Keeps a Proxmox VE cluster, the agent containers on its Docker hosts, and other Linux hosts
-(a Raspberry Pi) patched, on one weekly schedule:
+Keeps a Proxmox VE cluster (including LXC agent containers), optional Docker host agent
+containers, and other Linux hosts (a Raspberry Pi) patched, on one weekly schedule:
 
-- **Guests:** every LXC container and VM with `apt`, with a rollback snapshot and a restart where
-  updates need one.
+- **Guests:** every running LXC container (including `agent`-tagged LXCs and this agent's own LXC)
+  and VM with `apt`, with a rollback snapshot and a restart where updates need one. Ephemeral
+  `failover`-tagged LXCs are automatically skipped.
 - **SSH hosts:** a Linux host outside Proxmox (a Raspberry Pi), reached over SSH with `sudo`.
-- **Container rebuilds:** every agent container on the Docker hosts is rebuilt from a fresh base image
-  with a full OS upgrade.
+- **Container rebuilds (optional):** when `DOCKER_HOSTS` is configured, every agent container on
+  those Docker hosts is rebuilt from a fresh base image with a full OS upgrade.
 - **Nodes:** every Proxmox node, with reboots held back until the rest of the window is done.
 
 CPU/RAM resizing, disk growth and Uptime Kuma monitors are another agent's job (the Proxmox janitor).
@@ -17,7 +18,7 @@ CPU/RAM resizing, disk growth and Uptime Kuma monitors are another agent's job (
 | When | What |
 |---|---|
 | Daily at `CHECK_TIME` (07:00) | Checks every node, running guest and SSH host for updates and needed restarts, and reports anything new. |
-| Weekly at `WINDOW_DAY` `WINDOW_TIME` (Sun 03:00) | The maintenance window, one step at a time: **1.** every guest gets a pre-patch snapshot, `apt full-upgrade`, a restart if it needs one, then the snapshot is deleted. **2.** Every SSH host gets `apt full-upgrade`, and a reboot if `/run/reboot-required` appears. **3.** Every Docker host rebuilds every agent container. **4.** Every node gets `apt full-upgrade`, no reboot yet. **5.** Node reboots, from `NODE_REBOOT_DELAY_MINUTES` (60) after the window started. A summary is posted at the end. |
+| Weekly at `WINDOW_DAY` `WINDOW_TIME` (Sun 03:00) | The maintenance window, one step at a time: **1.** every guest gets a pre-patch snapshot, `apt full-upgrade`, a restart if it needs one, then the snapshot is deleted (`SELF_GUEST` last). **2.** Every SSH host gets `apt full-upgrade`, and a reboot if `/run/reboot-required` appears. **3.** Optional: every configured Docker host rebuilds its agent containers (skipped when `DOCKER_HOSTS` is unset). **4.** Every node gets `apt full-upgrade`, no reboot yet. **5.** Node reboots, from `NODE_REBOOT_DELAY_MINUTES` (60) after the window started. A summary is posted at the end. |
 
 Guardrails:
 
@@ -36,11 +37,12 @@ Guardrails:
 - **CPU/RAM changes** the janitor made to a VM wait for a restart; the guest check sees them and the
   window restarts the VM.
 - **Rebuilds:** a rebuilt container that doesn't stay up is rolled back by `agent-deploy`.
-- **Exclusions:** `EXCLUDE_GUESTS` (VMIDs or names) are never patched or restarted.
-- **Restarting itself:** the agent runs inside one of the guests, as one of the containers, on one
-  of the nodes. Whatever would restart it comes last in its phase, and the step is recorded first.
-  After the restart it finds the unfinished window and finishes it. Rebooting its own node is
-  announced before it happens.
+- **Exclusions:** `EXCLUDE_GUESTS` (VMIDs or names) and any guest tagged `failover` (ephemeral
+  failover containers) are never checked, snapshotted, patched, or restarted.
+- **Restarting itself:** the agent runs inside one of the guests (typically an LXC), on one of the
+  nodes. Whatever would restart it comes strictly last in its phase, and the step is recorded first.
+  After the restart it finds the unfinished window, cleans up its snapshot, and finishes the rest of
+  the window. Rebooting its own node is announced before it happens.
 
 ## How it reaches things
 
@@ -65,10 +67,10 @@ only; a needed reboot waits for the window's reboot phase) and `redeploy_contain
 
 ## Deploy
 
-Every push to `main` runs the tests. The deploy job then sends the build context and a rendered
-`agent.env` to a Docker host, where the root-owned `agent-deploy` builds the image and replaces the
-container, rolling back if the new one doesn't stay up. State lives in the `patchers-anonymous-data`
-volume.
+Every push to `main` runs the tests. The deploy job then sends the staged app and rendered
+`agent.env` to `AGENT_HOST`, defaulting to LXC deployment (`agent-lxc-deploy` when `DEPLOY_TARGET`
+is unset or `lxc`). Set `DEPLOY_TARGET=docker` to deploy via `agent-deploy` onto a Docker host
+instead. State lives in `/var/lib/patchers-anonymous`.
 
 ### One-time setup
 
@@ -97,10 +99,10 @@ This repository contains **no secrets**. Set them under **Settings â†’ Actions â
 | secret | `NOTIFY_URLS` | Comma-separated Apprise URLs. A Discord webhook gets formatted embeds. |
 | secret | `AGENT_BUS_TOKEN` | Long random bearer token for the agent bus (`openssl rand -hex 32`); the same value goes in your assistant's MCP config. |
 | secret | `APPROVAL_NOTIFY_URLS` | Apprise URL(s) of an audit channel your assistant can't read. Required for any requested change to run. |
-| variable | `AGENT_HOST`, `PRIORITY`, `BUS_HOST_PORT` | The Docker host to deploy to, `high` or `low` (picks the runner), and the agent bus host port. |
+| variable | `AGENT_HOST`, `DEPLOY_TARGET`, `BUS_HOST_PORT` | The deploy host, optional deploy target (`lxc` default, or `docker`), and optional agent bus host port (Docker mode). |
 | variable | `PVE_NODES` | `name=address,...` for every node. |
-| variable | `DOCKER_HOSTS` | `name=address,...` of the Docker hosts whose agents are rebuilt. |
-| variable | `SELF_GUEST` | VMID of the guest the agent runs in. |
+| variable | `DOCKER_HOSTS` | Optional: `name=address,...` of Docker hosts whose agent containers are rebuilt (omit for LXC-only setups). |
+| variable | `SELF_GUEST` | VMID of the guest (LXC or VM) the agent runs in; patched and restarted last. |
 | variable | `PI_HOST`, `PI_HOST_KEY` | The Pi's address, and its pinned host key (`ssh-ed25519 AAAA...`). Unset `PI_HOST` turns SSH hosts off. |
 | variable | `PI_NAME` | Optional: the name it's shown under (default `raspberrypi`). |
 | secret | `PI_SSH_USER` | The login on the Pi. Required with `PI_HOST`. |

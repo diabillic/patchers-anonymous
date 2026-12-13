@@ -817,3 +817,126 @@ def test_discord_posts_are_sent_under_the_agents_own_name(monkeypatch):
     assert [p["username"] for p in posted] == ["patchers-anonymous", "Someone else"]
 
 
+# --- LXC-only agent architecture ---
+
+LXC_GUESTS = [
+    {"vmid": 203, "name": "patchers-anonymous", "node": "pve1", "type": "lxc", "status": "running",
+     "tags": "agent;high-priority"},
+    {"vmid": 201, "name": "sonarr-agent", "node": "pve2", "type": "lxc", "status": "running",
+     "tags": "agent;high-priority"},
+    {"vmid": 202, "name": "pihole-agent", "node": "pve1", "type": "lxc", "status": "running",
+     "tags": "agent;high-priority"},
+    {"vmid": 250, "name": "web", "node": "pve2", "type": "lxc", "status": "running",
+     "tags": "low-priority"},
+]
+
+
+def test_config_allows_empty_docker_hosts(monkeypatch):
+    monkeypatch.setenv("PVE_NODES", "pve1=192.0.2.11, pve2=192.0.2.12")
+    monkeypatch.delenv("DOCKER_HOSTS", raising=False)
+    monkeypatch.setenv("SELF_GUEST", "203")
+    c = Config.from_env()
+    assert c.docker_hosts == {} and c.self_guest == "203" and c.redeploy is True
+    monkeypatch.setenv("DOCKER_HOSTS", "   ")
+    assert Config.from_env().docker_hosts == {}
+
+
+def test_lxc_only_window_with_empty_docker_hosts(tmp_path):
+    clock = Clock()
+    c = FakeCluster(LXC_GUESTS, clock)
+    d = FakeDocker(clock)
+    j, c, n = janitor(tmp_path, clock, cluster=c, docker=d, docker_hosts={}, self_guest="203",
+                      redeploy=True, reboot_nodes=False)
+    j.check()
+    steps = [(s["kind"], s["id"]) for s in j.plan_steps()]
+    assert [i for k, i in steps if k == "guest"] == ["202", "201", "250", "203"]
+    assert all(k != "redeploy" for k, _ in steps)
+    assert "every agent container" not in j.status()["schedule"]
+    lines = j.run_window()
+    assert d.calls == []
+    assert any("**sonarr-agent**" in l and l.startswith("✅") for l in lines)
+    assert any("**patchers-anonymous**" in l and l.startswith("✅") for l in lines)
+    assert j.state["window"]["finished"]
+    with pytest.raises(ValueError, match="DOCKER_HOSTS"):
+        j.request_redeploy()
+
+
+def test_failover_tagged_lxc_is_skipped(tmp_path):
+    clock = Clock()
+    guests = LXC_GUESTS + [
+        {"vmid": 298, "name": "sonarr-failover", "node": "pve2", "type": "lxc", "status": "running",
+         "tags": "agent;failover"},
+        {"vmid": 299, "name": "pihole-failover", "node": "pve1", "type": "lxc", "status": "running",
+         "tags": "FAILOVER"},
+    ]
+    c = FakeCluster(guests, clock)
+    j, c, n = janitor(tmp_path, clock, cluster=c, docker_hosts={}, self_guest="203", reboot_nodes=False)
+    findings = j.check()
+    assert j.targets["guest:298"].status == "excluded"
+    assert j.targets["guest:299"].status == "excluded"
+    assert not any("298" in f.key or "299" in f.key for f in findings)
+    assert c.requests("298") == [] and c.requests("299") == []
+    assert all(s["id"] not in ("298", "299") for s in j.plan_steps() if s["kind"] == "guest")
+    with pytest.raises(ValueError, match="excluded"):
+        j.request_guests([298])
+    j.run_window()
+    assert c.requests("298") == [] and c.requests("299") == []
+
+
+def test_lxc_self_guest_full_maintenance_window(tmp_path):
+    clock = Clock()
+    guests = LXC_GUESTS + [
+        {"vmid": 299, "name": "temp-failover", "node": "pve1", "type": "lxc", "status": "running",
+         "tags": "agent;failover"},
+    ]
+    c = FakeCluster(guests, clock, need_restart={"203"}, node_reboot={"pve2"})
+    h = FakeHosts(clock)
+    d = FakeDocker(clock)
+    state_file = tmp_path / "s.json"
+
+    persisted_before_reboot = {}
+    orig_call = c.call
+
+    def spy_call(node, request, *args, timeout=900):
+        if request == "guest-reboot" and args and args[0] == "203":
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            step = next(s for s in saved["window"]["steps"] if s["kind"] == "guest" and s["id"] == "203")
+            persisted_before_reboot.update(step)
+        return orig_call(node, request, *args, timeout=timeout)
+
+    c.call = spy_call
+    j, c, n = janitor(tmp_path, clock, cluster=c, docker=d, hosts=h, docker_hosts={}, self_guest="203")
+
+    def die(seconds):
+        if seconds >= 600:
+            raise Killed  # detached pct reboot restarts the self LXC
+        clock.sleep(seconds)
+
+    j.sleep = die
+    with pytest.raises(Killed):
+        j.run_window()
+
+    # Other LXC agents were patched before self-LXC (203); failover LXC (299) was untouched
+    patch_order = [call[2] for call in c.calls if call[1] == "guest-patch"]
+    assert patch_order == ["202", "201", "250", "203"]
+    assert c.requests("299") == []
+    assert d.calls == []
+    # State persisted "rebooting" + snapshot BEFORE detached guest-reboot was called
+    assert persisted_before_reboot["status"] == "rebooting"
+    assert persisted_before_reboot["snapshot"] == "prepatch-20261025-030000"
+    assert "guest-delsnapshot" not in c.requests("203")
+
+    # Resumed process drops self-LXC snapshot and proceeds to SSH host and Proxmox nodes
+    j2, _, n2 = janitor(tmp_path, clock, cluster=c, docker=d, hosts=h, docker_hosts={}, self_guest="203")
+    lines = j2.run_window(resume=True)
+    assert c.requests("203").count("guest-patch") == 1
+    assert ("pve1", "guest-delsnapshot", "203", "prepatch-20261025-030000") in c.calls
+    assert any("**patchers-anonymous**" in l and "then restarted" in l for l in lines)
+    assert any("**raspberrypi**" in l and "then rebooted" in l for l in lines)
+    assert any("**pve2**" in l and "rebooted" in l for l in lines)
+    assert any("**pve1**" in l and "updates applied" in l for l in lines)
+    assert d.calls == []
+    assert n2.reports[-1][0] == "Maintenance window" and j2.state["window"]["finished"]
+
+
+

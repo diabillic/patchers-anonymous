@@ -77,7 +77,7 @@ def _pi() -> dict[str, SshHost]:
 @dataclass
 class Config:
     nodes: dict[str, str]  # Proxmox node name -> SSH address
-    docker_hosts: dict[str, str] = field(default_factory=dict)  # guest name -> SSH address (agent-redeploy)
+    docker_hosts: dict[str, str] = field(default_factory=dict)  # optional: guest name -> SSH address (agent-redeploy)
     self_guest: str = ""  # VMID of the guest this agent runs in: always handled last
     ssh_key: str = "/var/lib/patchers-anonymous/.ssh/id_ed25519"
     known_hosts: str = "/var/lib/patchers-anonymous/known_hosts"
@@ -89,12 +89,12 @@ class Config:
     window_time: str = "03:00"
     window_hours: int = 3  # don't start a missed window later than this after window_time
 
-    # Maintenance window: every guest, the SSH hosts, every agent container, every node's patches, then node reboots
+    # Maintenance window: every guest, SSH hosts, optional Docker container rebuilds, node patches, then node reboots
     node_reboot_delay_minutes: int = 60  # node reboots start this long after the window starts (and never before
                                          # everything else is done)
     reboot_guests: bool = True  # restart guests whose patches need it (this agent's own guest last)
     reboot_nodes: bool = True  # reboot nodes one at a time, quorum checked (this agent's own node last)
-    redeploy: bool = True  # rebuild every agent container on the docker hosts
+    redeploy: bool = True  # rebuild every agent container on configured DOCKER_HOSTS (skipped when empty)
     keep_snapshots: bool = False  # true: keep the pre-patch snapshot after a successful patch too
     snapshot_keep: int = 2
     exclude: list[str] = field(default_factory=list)  # VMIDs or names never patched, restarted or resized
