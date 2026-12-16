@@ -60,7 +60,7 @@ Guardrails:
 
 ## Agent bus (MCP for an assistant such as Hermes Agent)
 
-Same as the other agents (see the sonarr-health-agent README). Read-only tools: `patch_status`,
+Same as the other agents (see the sonarr-health README). Read-only tools: `patch_status`,
 `list_updates`, `job_status`, plus the common `agent_*` tools. Tools that change things, and need
 your approval: `patch_guests` (patch now instead of waiting for the window), `patch_node` (patches
 only; a needed reboot waits for the window's reboot phase) and `redeploy_containers`.
@@ -74,7 +74,7 @@ instead. State lives in `/var/lib/patchers-anonymous`.
 
 ### One-time setup
 
-Prepare the Docker hosts with the dockerfile-agent repository's `deploy/docker-host.sh`. Then, from a
+Prepare the Docker hosts with the dockerfile repository's `deploy/docker-host.sh`. Then, from a
 workstation with root SSH to every node:
 
 ```bash

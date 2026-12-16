@@ -110,7 +110,7 @@ class FakeCluster:
 
 
 class FakeDocker:
-    def __init__(self, clock, agents=("sonarr-agent",)):
+    def __init__(self, clock, agents=("sonarr",)):
         self.clock, self.agents, self.calls, self.started = clock, list(agents), [], None
 
     def call(self, host, request, timeout=60):
@@ -822,9 +822,9 @@ def test_discord_posts_are_sent_under_the_agents_own_name(monkeypatch):
 LXC_GUESTS = [
     {"vmid": 203, "name": "patchers-anonymous", "node": "pve1", "type": "lxc", "status": "running",
      "tags": "agent;high-priority"},
-    {"vmid": 201, "name": "sonarr-agent", "node": "pve2", "type": "lxc", "status": "running",
+    {"vmid": 201, "name": "sonarr", "node": "pve2", "type": "lxc", "status": "running",
      "tags": "agent;high-priority"},
-    {"vmid": 202, "name": "pihole-agent", "node": "pve1", "type": "lxc", "status": "running",
+    {"vmid": 202, "name": "pihole", "node": "pve1", "type": "lxc", "status": "running",
      "tags": "agent;high-priority"},
     {"vmid": 250, "name": "web", "node": "pve2", "type": "lxc", "status": "running",
      "tags": "low-priority"},
@@ -854,7 +854,7 @@ def test_lxc_only_window_with_empty_docker_hosts(tmp_path):
     assert "every agent container" not in j.status()["schedule"]
     lines = j.run_window()
     assert d.calls == []
-    assert any("**sonarr-agent**" in l and l.startswith("✅") for l in lines)
+    assert any("**sonarr**" in l and l.startswith("✅") for l in lines)
     assert any("**patchers-anonymous**" in l and l.startswith("✅") for l in lines)
     assert j.state["window"]["finished"]
     with pytest.raises(ValueError, match="DOCKER_HOSTS"):
