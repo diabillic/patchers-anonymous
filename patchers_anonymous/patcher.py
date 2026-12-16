@@ -86,7 +86,7 @@ def plural(n: int, word: str) -> str:
 
 
 def is_failover(tags: list[str]) -> bool:
-    """True for ephemeral failover LXCs created by lxcmover-agent during a host outage."""
+    """True for ephemeral failover LXCs created by lxcmover during a host outage."""
     return any(tag.strip().lower() == "failover" for tag in tags)
 
 
