@@ -30,6 +30,10 @@ Guardrails:
   that were running and don't start on boot are started again afterwards.
 - **Snapshots:** if the pre-patch snapshot fails, the guest isn't patched. A failed patch or restart
   keeps its snapshot for rollback (at most `SNAPSHOT_KEEP` per guest). SSH hosts have no snapshot.
+- **Guests that are normally off:** a stopped guest with the Proxmox tag `patch-window` is turned on at
+  the start of the window, patched like the others, and turned off again before any node is patched.
+  If it was already on, it stays on. The daily check leaves it off. Only guests with that tag can be
+  shut down; the node script refuses any other. An interrupted window still turns it off.
 - **SSH hosts** are rebooted only when their packages ask for it (`/run/reboot-required`). After a
   reboot the agent waits up to 10 minutes for SSH to answer again and reports if it doesn't. A host
   it can't reach is skipped, and the rest of the window carries on. The upgrade runs in its own
@@ -48,7 +52,7 @@ Guardrails:
 
 - **Proxmox nodes:** its own SSH key, pinned to `node/patch-cmd`:
   `command="/usr/local/sbin/patch-cmd",restrict,from="<agent address>"`. That script accepts a fixed
-  set of requests (inventory, checks, patching, snapshots, guest restart/start/status, node reboot)
+  set of requests (inventory, checks, patching, snapshots, guest restart/start/status, shutdown of guests tagged `patch-window`, node reboot)
   with validated arguments, and nothing else. There's no shell, and none of the janitor's disk or
   resize requests.
 - **Docker hosts:** the same key, pinned to `agent-redeploy-ssh redeploy` on the `deploy` user: it can

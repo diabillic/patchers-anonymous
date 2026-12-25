@@ -103,6 +103,9 @@ class FakeCluster:
             started = g["status"] != "running"
             g["status"] = "running"
             return {"started": started}
+        if request == "guest-shutdown":
+            next(g for g in self.guests if str(g["vmid"]) == vmid)["status"] = "stopped"
+            return {"stopped": True}
         return {"ok": True}
 
     def requests(self, vmid):
@@ -939,4 +942,107 @@ def test_lxc_self_guest_full_maintenance_window(tmp_path):
     assert n2.reports[-1][0] == "Maintenance window" and j2.state["window"]["finished"]
 
 
+# --- guests that are only on for the window (tag patch-window) ---
 
+SLEEPER = {"vmid": 120, "name": "docker-test", "node": "pve2", "type": "qemu", "status": "stopped",
+           "tags": "docker-test;patch-window"}
+
+
+def test_window_turns_a_sleeping_guest_on_patches_it_and_turns_it_off(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS + [SLEEPER], clock, need_restart={"120"})
+    j, _, n = janitor(tmp_path, clock, c)
+    lines = j.run_window()
+    assert [r for r in c.requests("120") if r != "guest-status"] == [
+        "guest-start", "guest-check", "guest-snapshot", "guest-patch", "guest-check", "guest-reboot",
+        "guest-delsnapshot", "guest-shutdown"]
+    assert "guest-start" not in c.requests("103")  # stopped without the tag: left alone
+    assert next(g for g in c.guests if g["vmid"] == 120)["status"] == "stopped"
+    assert any("docker-test" in x and "turned off again" in x for x in lines)
+    first_node = next(i for i, x in enumerate(c.calls) if x[1] == "node-patch")
+    assert c.calls.index(("pve2", "guest-shutdown", "120")) < first_node
+
+
+def test_a_sleeping_guest_without_updates_is_turned_off_too(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS + [SLEEPER], clock, checks={"120": {"updates": [], "restart_needed": False, "reasons": []}})
+    j, _, n = janitor(tmp_path, clock, c)
+    j.run_window()
+    assert c.requests("120")[-1] == "guest-shutdown" and "guest-patch" not in c.requests("120")
+
+
+def test_a_guest_someone_is_using_stays_on(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS + [dict(SLEEPER, status="running")], clock)
+    j, _, n = janitor(tmp_path, clock, c)
+    j.run_window()
+    assert "guest-patch" in c.requests("120") and "guest-shutdown" not in c.requests("120")
+
+
+def test_operator_start_after_inventory_stays_on(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS + [SLEEPER], clock)
+    j, _, _ = janitor(tmp_path, clock, c)
+    call = c.call
+
+    def concurrent_start(node, cmd, *args, **kwargs):
+        if cmd == "guest-start":
+            next(g for g in c.guests if g["vmid"] == 120)["status"] = "running"
+        return call(node, cmd, *args, **kwargs)
+    c.call = concurrent_start
+    j.run_window()
+    assert "guest-start" in c.requests("120") and "guest-shutdown" not in c.requests("120")
+
+
+def test_a_failed_patch_still_turns_the_guest_off(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS + [SLEEPER], clock, fail={("guest-patch", "120"): "dpkg error"})
+    j, _, n = janitor(tmp_path, clock, c)
+    lines = j.run_window()
+    assert c.requests("120")[-1] == "guest-shutdown" and any("patching failed" in x for x in lines)
+
+
+def test_killed_after_turning_a_guest_on_it_is_turned_off_on_resume(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS + [SLEEPER], clock)
+    j, _, _ = janitor(tmp_path, clock, c)
+
+    def die(*a, **kw):
+        raise Killed()
+    j._wait_guest = die
+    with pytest.raises(Killed):
+        j.run_window()
+    again, _, _ = janitor(tmp_path, clock, c)
+    again.run_window(resume=True)
+    assert c.requests("120")[-1] == "guest-shutdown"
+
+
+def test_a_guest_that_wont_start_is_reported_and_the_window_goes_on(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS + [SLEEPER], clock, fail={("guest-start", "120"): "no memory"})
+    j, _, n = janitor(tmp_path, clock, c)
+    lines = j.run_window()
+    assert any("docker-test" in x and "no memory" in x for x in lines) and "guest-patch" in c.requests("101")
+
+
+def test_daily_check_leaves_a_sleeping_guest_alone_and_says_nothing(tmp_path):
+    clock = Clock()
+    c = FakeCluster(GUESTS + [SLEEPER], clock)
+    j, _, _ = janitor(tmp_path, clock, c)
+    keys = [f.key for f in j.check()]
+    assert "stopped:guest:103" in keys and "stopped:guest:120" not in keys and c.requests("120") == []
+
+
+def test_node_cmd_only_shuts_down_guests_with_the_tag(monkeypatch):
+    mod = node_cmd()
+    asked = []
+    monkeypatch.setattr(mod, "guest_type", lambda v: "qemu")
+    monkeypatch.setattr(mod, "guest_running", lambda v, k: True)
+    monkeypatch.setattr(mod, "run", lambda cmd, *a, **kw: (asked.append(cmd), (0, ""))[1])
+    monkeypatch.setattr(mod, "pvesh", lambda path, *a: {"tags": "web"})
+    with pytest.raises(mod.Refused):
+        mod.dispatch("guest-shutdown 101")
+    assert asked == []
+    monkeypatch.setattr(mod, "pvesh", lambda path, *a: {"tags": "docker-test;patch-window"})
+    assert mod.dispatch("guest-shutdown 120") == {"vmid": "120", "stopped": True}
+    assert asked == [["qm", "shutdown", "120", "--timeout", "300"]]

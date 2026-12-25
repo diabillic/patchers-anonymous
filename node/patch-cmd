@@ -16,7 +16,8 @@ can ask for exactly these things and nothing else. Each prints one JSON object o
   guest-reboot VMID               restart a guest, detached (it completes even if the caller goes away)
   guest-status VMID               whether it's running, its uptime in seconds, and (for a VM) whether its
                                   guest agent answers
-  guest-start VMID                start a stopped guest (after a node reboot)
+  guest-start VMID                start a stopped guest (after a node reboot, or for its weekly patches)
+  guest-shutdown VMID             shut a guest down; refused unless it has the tag patch-window
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import time
 from datetime import datetime, timezone
 
 SNAPSHOT_PREFIX = "prepatch-"
+WINDOW_TAG = "patch-window"  # a guest that is off between windows: turned on, patched, turned off
 REBOOT_LOCK = "/etc/pve/janitor-reboot.lock"  # cluster-wide: "<epoch seconds> <node>" (name kept from the janitor)
 REBOOT_LOCK_SECONDS = 300
 APT_UPGRADE = ("apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "
@@ -256,6 +258,20 @@ def guest_start(vmid: str) -> dict:
     return {"vmid": vmid, "started": True, "running": True}
 
 
+def guest_shutdown(vmid: str) -> dict:
+    """Only for guests that are meant to be off between windows, so a mistake here can't stop anything else."""
+    kind = guest_type(vmid)
+    tags = str(pvesh(f"/nodes/{socket.gethostname()}/{kind}/{vmid}/config").get("tags") or "")
+    if WINDOW_TAG not in re.split(r"[;, ]+", tags):
+        raise Refused(f"guest {vmid} doesn't have the tag {WINDOW_TAG}")
+    if not guest_running(vmid, kind):
+        return {"vmid": vmid, "stopped": True}
+    rc, out = run([tool(kind), "shutdown", vmid, "--timeout", "300"], 360)
+    if rc != 0:
+        raise Refused(f"shutdown failed: {out.strip()[-300:]}")
+    return {"vmid": vmid, "stopped": True}
+
+
 # --- disks ---
 
 def node_reboot_reasons() -> list[str]:
@@ -380,6 +396,7 @@ COMMANDS = {
     "guest-reboot": (guest_reboot, [VMID]),
     "guest-status": (guest_status, [VMID]),
     "guest-start": (guest_start, [VMID]),
+    "guest-shutdown": (guest_shutdown, [VMID]),
 }
 
 

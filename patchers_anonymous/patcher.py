@@ -1,7 +1,8 @@
 """Patching, restarts and the weekly maintenance window.
 
 The window runs these phases, one step at a time, and records every step in the state file:
-  1. every guest: pre-patch snapshot, apt full-upgrade, restart if it needs one, drop the snapshot
+  1. every guest: pre-patch snapshot, apt full-upgrade, restart if it needs one, drop the snapshot.
+     A stopped guest with the tag patch-window is turned on first and turned off again after its patch
   2. every SSH host (the Pi): apt full-upgrade, reboot if /run/reboot-required, wait for it to answer
   3. every Docker host (optional, when DOCKER_HOSTS is set): rebuild every agent container
   4. every node: apt full-upgrade only
@@ -88,6 +89,11 @@ def plural(n: int, word: str) -> str:
 def is_failover(tags: list[str]) -> bool:
     """True for ephemeral failover LXCs created by lxcmover during a host outage."""
     return any(tag.strip().lower() == "failover" for tag in tags)
+
+
+def sleeps(tags: list[str]) -> bool:
+    """True for a guest that is normally off: the window turns it on, patches it and turns it off again."""
+    return any(tag.strip().lower() == "patch-window" for tag in tags)
 
 
 def schedule_due(cfg: Config, last: dict, now: datetime) -> list[str]:
@@ -202,6 +208,8 @@ class Patcher:
                                    section=PROBLEMS, line=f"{t.md} — couldn't check: {t.error}"))
                 continue
             if t.status == "stopped":
+                if sleeps(t.tags):
+                    continue  # it's meant to be off; the window turns it on
                 out.append(Finding(f"stopped:{t.key}", f"{t.label} is stopped, so it isn't checked or patched.",
                                    "info", once=True, section=SKIPPED, line=f"{t.md} — stopped"))
                 continue
@@ -458,6 +466,42 @@ class Patcher:
 
     # --- the maintenance window ---
 
+    def _wake(self, win: dict) -> list[str]:
+        """Turn on every stopped guest with the tag patch-window and check it. The step that turns it off
+        again is saved as soon as the node confirms starting it. Returns the problems."""
+        asleep = [t for t in self.targets.values() if t.kind in ("lxc", "qemu") and t.status == "stopped"
+                  and sleeps(t.tags) and not is_failover(t.tags)]
+        if not asleep:
+            return []
+        problems = []
+        for t in asleep:
+            try:
+                started = self.cluster.call(t.node, "guest-start", t.ident, timeout=360)
+                # An operator may have started the guest since inventory was collected.
+                if started.get("started"):
+                    win["steps"].append({"kind": "guest-off", "id": t.ident, "status": "pending"})
+                    self.state.save()
+                if not self._wait_guest(t):
+                    problems.append(f"❌ {t.md}: turned on for patching, but it didn't answer within "
+                                    f"{WAIT_GUEST // 60} min. Not patched.")
+                    continue
+                t.status = "running"
+                self._fill(t, self.cluster.call(t.node, "guest-check", t.ident))
+            except RemoteError as exc:
+                t.error = str(exc)
+                problems.append(f"❌ {t.md}: couldn't be turned on and checked for patching: {exc}")
+        return problems
+
+    def _turn_off(self, step: dict) -> str:
+        t = self.targets.get(f"guest:{step['id']}")
+        if t is None:
+            return f"⏭️ guest {step['id']}: no longer in the cluster."
+        try:
+            self.cluster.call(t.node, "guest-shutdown", t.ident, timeout=400)
+        except RemoteError as exc:
+            return f"❌ {t.md}: still on after patching, it couldn't be turned off: {exc}"
+        return f"💤 {t.md}: turned off again."
+
     def plan_steps(self) -> list[dict]:
         """Every step of a window from the last check, this agent's own guest/host/node last in each phase."""
         guests = [t for t in self.targets.values()
@@ -496,7 +540,14 @@ class Patcher:
         if not (resume and win.get("steps") and not win.get("finished")):
             self.check()
             win.clear()
-            win.update(started=self.clock(), steps=self.plan_steps(), finished=None)
+            win.update(started=self.clock(), steps=[], finished=None)
+            problems = self._wake(win)
+            off = win["steps"]
+            steps = self.plan_steps()
+            # Off again right after the last guest, so before any node is patched or rebooted.
+            at = sum(s["kind"] == "guest" for s in steps)
+            win["steps"] = [{"kind": "note", "id": "", "status": "done", "result": p} for p in problems] + \
+                steps[:at] + off + steps[at:]
             self.state.save()
             log.info("Maintenance window: %d step(s)", len(win["steps"]))
         elif not self.targets:
@@ -532,6 +583,8 @@ class Patcher:
             if t.error:
                 return f"⏭️ {t.md}: skipped, couldn't reach it ({t.error})."
             return self.patch_host(t)
+        if step["kind"] == "guest-off":
+            return self._turn_off(step)
         if step["kind"] == "node-reboot":
             return self._run_node_reboot(step)
         if step["kind"] == "guest":
